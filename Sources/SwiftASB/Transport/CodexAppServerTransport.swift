@@ -33,6 +33,8 @@ internal actor CodexAppServerTransport: CodexAppServerTransporting {
     private var recentStandardErrorLines: [String] = []
     private var lastExecutableResolution: CodexCLIExecutableResolver.Resolution?
     private var hasFinished = false
+    private var standardOutputContinuation: AsyncStream<Data>.Continuation?
+    private var standardErrorContinuation: AsyncStream<Data>.Continuation?
 
     internal init(configuration: Configuration = .init()) {
         self.configuration = configuration
@@ -206,19 +208,31 @@ internal actor CodexAppServerTransport: CodexAppServerTransporting {
     }
 
     private func startStandardOutputLoop(fileHandle: FileHandle) {
-        fileHandle.readabilityHandler = { [weak self] handle in
-            let availableData = handle.availableData
-            Task {
-                await self?.handleStandardOutputChunk(availableData)
+        // Route stdout chunks through an ordered AsyncStream and drain them with a single consumer.
+        // Spawning a Task per readability callback does NOT preserve arrival order on an actor, so
+        // under bursty output (e.g. parallel tool calls) chunks could be applied out of order,
+        // corrupting the line buffer into invalid JSON and tearing down the transport mid-turn.
+        let (stream, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .unbounded)
+        standardOutputContinuation = continuation
+        fileHandle.readabilityHandler = { handle in
+            continuation.yield(handle.availableData)
+        }
+        Task { [weak self] in
+            for await chunk in stream {
+                await self?.handleStandardOutputChunk(chunk)
             }
         }
     }
 
     private func startStandardErrorLoop(fileHandle: FileHandle) {
-        fileHandle.readabilityHandler = { [weak self] handle in
-            let availableData = handle.availableData
-            Task {
-                await self?.handleStandardErrorChunk(availableData)
+        let (stream, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .unbounded)
+        standardErrorContinuation = continuation
+        fileHandle.readabilityHandler = { handle in
+            continuation.yield(handle.availableData)
+        }
+        Task { [weak self] in
+            for await chunk in stream {
+                await self?.handleStandardErrorChunk(chunk)
             }
         }
     }
@@ -346,6 +360,10 @@ internal actor CodexAppServerTransport: CodexAppServerTransporting {
 
         standardOutputHandle?.readabilityHandler = nil
         standardErrorHandle?.readabilityHandler = nil
+        standardOutputContinuation?.finish()
+        standardErrorContinuation?.finish()
+        standardOutputContinuation = nil
+        standardErrorContinuation = nil
 
         try? standardInputHandle?.close()
         standardInputHandle = nil
